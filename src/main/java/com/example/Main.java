@@ -3,72 +3,96 @@ package com.example;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public class Main {
-    private static final Pattern IGNORED = Pattern.compile("(?s)/\\*.*?\\*/|//[^\\r\\n]*|\"\"\".*?\"\"\"|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'");
+    private static final Pattern IGNORED = Pattern.compile("(?s)/\\*.*?\\*/|//[^\\r\\n]*|\"\"\".*?\"\"\"|\"(?:\\\\.|[^\"\\\\])*+\"|'(?:\\\\.|[^'\\\\])*+'");
     private static final Pattern DECLARATION = Pattern.compile("\\b(?:class|interface)\\s+([\\w$]+)\\s*([^\\{]*)\\{", Pattern.DOTALL);
     private static final Pattern RELATION = Pattern.compile("\\b(extends|implements)\\s+([^\\{]+?)(?=\\b(?:extends|implements)\\b|$)", Pattern.DOTALL);
-    private static final Pattern TYPE = Pattern.compile("(?:[A-Za-z_$][\\w$]*\\.)*[A-Za-z_$][\\w$]*");
+    private static final Pattern TYPE = Pattern.compile("[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*+");
 
-    public static void main(String[] args) throws IOException, InterruptedException, ExecutionException {
-        String projectPath = "C:/Users/Пользователь/spring-framework";
+    private static final Path STOP = Path.of("");
+
+    private record FileResult(Map<String, Set<String>> index, IOException error) {}
+
+    public static void main(String[] args) throws IOException, InterruptedException {
         int threadCount = 4;
-        boolean printIndex = false;
-        Path root = Path.of(projectPath);
+        Path root = Path.of(args.length == 0 ? "." : args[0]);
         List<Path> files;
 
         try (Stream<Path> paths = Files.walk(root)) {
-            files = paths.filter(path -> path.toString().endsWith(".java")).toList();
+            files = paths.filter(path -> path.toString().endsWith(".java"))
+                    .filter(Files::isRegularFile)
+                    .toList();
         }
 
-        Map<String, Set<String>> results = new HashMap<>();
-        List<Future<Map<String, Set<String>>>> futures = new ArrayList<>();
+        BlockingQueue<Path> tasks = new LinkedBlockingQueue<>();
+        BlockingQueue<FileResult> results = new LinkedBlockingQueue<>();
+        Map<String, Set<String>> index = new TreeMap<>();
 
         try (ExecutorService executor = Executors.newFixedThreadPool(threadCount)) {
-            for (Path file : files) {
-                futures.add(executor.submit(() -> {
-                    Map<String, Set<String>> result = new HashMap<>();
-                    addRelations(Files.readString(file), result);
-                    return result;
-                }));
+            for (int i = 0; i < threadCount; i++) {
+                executor.execute(() -> processFiles(tasks, results));
             }
 
-            for (Future<Map<String, Set<String>>> future : futures) {
-                future.get().forEach((parent, children) -> {
-                    Set<String> allChildren = results.getOrDefault(parent, new HashSet<>());
-                    allChildren.addAll(children);
-                    results.put(parent, allChildren);
-                });
+            tasks.addAll(files);
+            for (int i = 0; i < threadCount; i++) {
+                tasks.add(STOP);
+            }
+
+            for (int i = 0; i < files.size(); i++) {
+                FileResult result = results.take();
+                if (result.error() != null) throw result.error();
+                result.index().forEach((parent, children) ->
+                        index.computeIfAbsent(parent, key -> new TreeSet<>()).addAll(children));
             }
         }
 
         System.out.println("Java-файлов найдено: " + files.size());
-        System.out.println("Типов в индексе: " + results.size());
+        System.out.println("Типов в индексе: " + index.size());
+        index.forEach((parent, children) -> System.out.println(parent + " -> " + String.join(", ", children)));
 
-        if (printIndex) {
-            results.forEach((parent, children) -> System.out.println(parent + " -> " + String.join(", ", children)));
-        }
-
-        Set<String> leaves = new TreeSet<>(results.keySet());
-        results.values().forEach(leaves::addAll);
-        results.forEach((parent, children) -> {
+        Set<String> leaves = new TreeSet<>(index.keySet());
+        index.values().forEach(leaves::addAll);
+        index.forEach((parent, children) -> {
             if (!children.isEmpty()) leaves.remove(parent);
         });
         System.out.println("Листьев: " + leaves.size());
+    }
+
+    private static void processFiles(BlockingQueue<Path> tasks, BlockingQueue<FileResult> results) {
+        try {
+            while (true) {
+                Path file = tasks.take();
+                if (STOP.equals(file)) return;
+                results.add(indexFile(file));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static FileResult indexFile(Path file) {
+        try {
+            Map<String, Set<String>> index = new HashMap<>();
+            addRelations(Files.readString(file), index);
+            return new FileResult(index, null);
+        } catch (IOException | RuntimeException e) {
+            return new FileResult(Map.of(), new IOException("Не удалось обработать файл " + file, e));
+        }
     }
 
     private static void addRelations(String source, Map<String, Set<String>> index) {
