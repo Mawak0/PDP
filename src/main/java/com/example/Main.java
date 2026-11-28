@@ -38,14 +38,9 @@ public class Main {
                     .toList();
         }
 
-        BlockingQueue<Path> tasks = new LinkedBlockingQueue<>();
-        BlockingQueue<FileResult> results = new LinkedBlockingQueue<>();
+        BlockingQueue<Path> tasks = new LinkedBlockingQueue<>(32);
+        BlockingQueue<FileResult> results = new LinkedBlockingQueue<>(32);
         Map<String, Set<String>> index = new TreeMap<>();
-
-        tasks.addAll(files);
-        for (int i = 0; i < threadCount; i++) {
-            tasks.add(STOP);
-        }
 
         Thread[] workers = new Thread[threadCount];
         for (int i = 0; i < workers.length; i++) {
@@ -53,18 +48,24 @@ public class Main {
             workers[i].start();
         }
 
+        Thread producer = new Thread(() -> submitFiles(files, tasks, threadCount));
+        producer.start();
+
+        IOException error = null;
         try {
             for (int i = 0; i < files.size(); i++) {
                 FileResult result = results.take();
-                if (result.error() != null) throw result.error();
+                if (result.error() != null && error == null) error = result.error();
                 result.index().forEach((parent, children) ->
                         index.computeIfAbsent(parent, key -> new TreeSet<>()).addAll(children));
             }
+            producer.join();
+            for (Thread worker : workers) worker.join();
         } finally {
-            for (Thread worker : workers) {
-                worker.join();
-            }
+            producer.interrupt();
+            for (Thread worker : workers) worker.interrupt();
         }
+        if (error != null) throw error;
 
         System.out.println("Java-файлов найдено: " + files.size());
         System.out.println("Типов в индексе: " + index.size());
@@ -78,12 +79,21 @@ public class Main {
         System.out.println("Листьев: " + leaves.size());
     }
 
+    private static void submitFiles(List<Path> files, BlockingQueue<Path> tasks, int threadCount) {
+        try {
+            for (Path file : files) tasks.put(file);
+            for (int i = 0; i < threadCount; i++) tasks.put(STOP);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private static void processFiles(BlockingQueue<Path> tasks, BlockingQueue<FileResult> results) {
         try {
             while (true) {
                 Path file = tasks.take();
                 if (STOP.equals(file)) return;
-                results.add(indexFile(file));
+                results.put(indexFile(file));
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
