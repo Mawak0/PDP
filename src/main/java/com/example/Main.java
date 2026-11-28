@@ -11,8 +11,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,8 +27,9 @@ public class Main {
     private record FileResult(Map<String, Set<String>> index, IOException error) {}
 
     public static void main(String[] args) throws IOException, InterruptedException {
+        String projectPath = "C:/Users/Пользователь/spring-framework";
         int threadCount = 4;
-        Path root = Path.of(args.length == 0 ? "." : args[0]);
+        Path root = Path.of(projectPath);
         List<Path> files;
 
         try (Stream<Path> paths = Files.walk(root)) {
@@ -43,21 +42,27 @@ public class Main {
         BlockingQueue<FileResult> results = new LinkedBlockingQueue<>();
         Map<String, Set<String>> index = new TreeMap<>();
 
-        try (ExecutorService executor = Executors.newFixedThreadPool(threadCount)) {
-            for (int i = 0; i < threadCount; i++) {
-                executor.execute(() -> processFiles(tasks, results));
-            }
+        tasks.addAll(files);
+        for (int i = 0; i < threadCount; i++) {
+            tasks.add(STOP);
+        }
 
-            tasks.addAll(files);
-            for (int i = 0; i < threadCount; i++) {
-                tasks.add(STOP);
-            }
+        Thread[] workers = new Thread[threadCount];
+        for (int i = 0; i < workers.length; i++) {
+            workers[i] = new Thread(() -> processFiles(tasks, results));
+            workers[i].start();
+        }
 
+        try {
             for (int i = 0; i < files.size(); i++) {
                 FileResult result = results.take();
                 if (result.error() != null) throw result.error();
                 result.index().forEach((parent, children) ->
                         index.computeIfAbsent(parent, key -> new TreeSet<>()).addAll(children));
+            }
+        } finally {
+            for (Thread worker : workers) {
+                worker.join();
             }
         }
 
